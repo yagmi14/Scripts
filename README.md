@@ -50,12 +50,11 @@ python3 tests/docker_cache_prune_test.py
 curl -fL --retry 2 https://raw.githubusercontent.com/yagmi14/Scripts/main/ssh-hardening.sh -o ssh-hardening.sh && sudo bash ssh-hardening.sh
 ```
 
-SSH 认证选项以先读到的配置为准。脚本使用
-`/etc/ssh/sshd_config.d/00-000-local-hardening.conf`，早于镜像常见的
-`00-cloudshlii-login.conf` 和 `50-cloud-init.conf`，避免它们的密码登录设置
-覆盖加固策略。旧版 `00-local-hardening.conf` 会保留，其中的旧端口按普通
-配置处理。主配置在 Include 前的设置或排序更早的自定义文件仍可能冲突；
-脚本会在重载前通过 `sshd -t` / `sshd -T` 检测并恢复配置。
+OpenSSH 采用先读到的全局认证设置。脚本在 `/etc/ssh/sshd_config` 首行
+加载 `/etc/ssh/sshd_config.hardening`，使加固策略先于镜像自带的全局设置生效。
+原有认证配置和 Include 行会保留，旧的 Port 声明会被注释。
+升级时自动迁移带有脚本管理标记的 `00-000-local-hardening.conf`。
+重载前使用 `sshd -t` 和 `sshd -T` 验证配置，验证或重载失败会恢复 SSH 配置。
 
 修改前备份位于 `/root/ssh-hardening-backup-*`。完成后保留当前会话，
 另开终端用公钥连接 `ssh -p 40022 root@服务器IP`，确认可登录后再关闭旧会话。

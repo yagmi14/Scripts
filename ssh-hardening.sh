@@ -46,9 +46,10 @@ F2B_BANTIME="${F2B_BANTIME:-10m}"
 # 脚本管理文件
 # ============================================================
 
-# OpenSSH 对认证选项采用先读到的值。必须早于镜像常见的
-# 00-cloudshlii-login.conf / 50-cloud-init.conf，避免校验失败后回滚。
-MANAGED_CONFIG="/etc/ssh/sshd_config.d/00-000-local-hardening.conf"
+# 从主配置首行加载，避免全局认证设置抢先取值，也避免被常规 *.conf 重复加载。
+SSHD_CONFIG="/etc/ssh/sshd_config"
+MANAGED_CONFIG="/etc/ssh/sshd_config.hardening"
+PREVIOUS_MANAGED_CONFIG="/etc/ssh/sshd_config.d/00-000-local-hardening.conf"
 
 F2B_CONFIG="/etc/fail2ban/jail.d/sshd.local"
 
@@ -58,7 +59,7 @@ MANAGED_CONFIG_EXISTED=0
 F2B_CONFIG_EXISTED=0
 SOCKET_DROPIN_EXISTED=0
 
-PORT_CONFIG_FILES_MODIFIED=()
+SSH_DROPINS_MODIFIED=()
 SOCKET_DISABLED_UNITS=()
 
 SSH_SOCKET=""
@@ -243,33 +244,30 @@ log "${#AUTHORIZED_KEYS_TO_ADD[@]} 把 SSH 公钥格式检查通过"
 # 创建备份
 # ============================================================
 
-BACKUP_DIR="/root/ssh-hardening-backup-$(date +%Y%m%d-%H%M%S)"
+[[ -f "$SSHD_CONFIG" ]] || die "找不到 SSH 主配置：$SSHD_CONFIG"
 
-mkdir -p "$BACKUP_DIR"
+exec {SSH_LOCK_FD}<"${SSHD_CONFIG%/*}"
+flock -n "$SSH_LOCK_FD" || die "无法取得 SSH 配置锁，请检查是否有加固脚本正在运行"
+
+BACKUP_DIR="$(mktemp -d "/root/ssh-hardening-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
 
 
 # ------------------------------------------------------------
 # 主配置备份
-# 用于失败回滚；脚本可能会注释其中的旧 Port 声明
+# 用于撤销脚本添加的 Include 和停用的旧 Port 声明
 # ------------------------------------------------------------
 
-if [[ -f /etc/ssh/sshd_config ]]; then
-
-    cp -a \
-        /etc/ssh/sshd_config \
-        "$BACKUP_DIR/sshd_config"
-
-fi
+cp -a "$SSHD_CONFIG" "$BACKUP_DIR/sshd_config"
 
 
 # ------------------------------------------------------------
 # 整个 sshd_config.d 备份
-# 仅作为人工恢复用途
+# 用于恢复脚本迁移或停用的配置
 # ------------------------------------------------------------
 
 if [[ -d /etc/ssh/sshd_config.d ]]; then
 
-    cp -a \
+    cp -aH \
         /etc/ssh/sshd_config.d \
         "$BACKUP_DIR/sshd_config.d"
 
@@ -286,7 +284,7 @@ if [[ -f "$MANAGED_CONFIG" ]]; then
 
     cp -a \
         "$MANAGED_CONFIG" \
-        "$BACKUP_DIR/00-000-local-hardening.conf"
+        "$BACKUP_DIR/sshd_config.hardening"
 
 fi
 
@@ -336,18 +334,18 @@ disable_existing_ssh_port_directives() {
 
     local file
 
-    for file in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+    for file in "$SSHD_CONFIG" /etc/ssh/sshd_config.d/*.conf; do
 
         [[ -f "$file" ]] || continue
-        [[ "$file" == "$MANAGED_CONFIG" ]] && continue
-
         if grep -Eq '^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+[0-9]+' "$file"; then
+
+            if [[ "$file" != "$SSHD_CONFIG" ]]; then
+                SSH_DROPINS_MODIFIED+=("$file")
+            fi
 
             sed -i -E \
                 's/^([[:space:]]*)[Pp][Oo][Rr][Tt]([[:space:]]+[0-9]+)([[:space:]]*(#.*))?$/\1# Disabled by ssh-hardening.sh: Port\2\3/' \
-                "$file"
-
-            PORT_CONFIG_FILES_MODIFIED+=("$file")
+                "$file" || return 1
 
             warn "已停用旧 SSH Port 配置：$file（统一使用 $SSH_PORT）"
 
@@ -363,41 +361,29 @@ disable_existing_ssh_port_directives() {
 # ============================================================
 
 rollback_ssh() {
+    local file
 
     warn "正在恢复脚本管理的 SSH 配置..."
 
 
     # --------------------------------------------------------
-    # 恢复被停用的旧 Port 配置
+    # 恢复主配置及已改动的附加配置
     # --------------------------------------------------------
 
-    for file in "${PORT_CONFIG_FILES_MODIFIED[@]}"; do
-
-        if [[ "$file" == "/etc/ssh/sshd_config" ]]; then
-
-            cp -a \
-                "$BACKUP_DIR/sshd_config" \
-                "$file"
-
-        elif [[ "$file" == /etc/ssh/sshd_config.d/* ]]; then
-
-            cp -a \
-                "$BACKUP_DIR/sshd_config.d/$(basename "$file")" \
-                "$file"
-
-        fi
-
+    cp -a --remove-destination "$BACKUP_DIR/sshd_config" "$SSHD_CONFIG"
+    for file in "${SSH_DROPINS_MODIFIED[@]}"; do
+        cp -a --remove-destination "$BACKUP_DIR/sshd_config.d/${file##*/}" "$file"
     done
 
 
     # --------------------------------------------------------
-    # 恢复 SSH drop-in
+    # 恢复脚本管理的加固配置
     # --------------------------------------------------------
 
     if [[ "$MANAGED_CONFIG_EXISTED" == "1" ]]; then
 
-        cp -a \
-            "$BACKUP_DIR/00-000-local-hardening.conf" \
+        cp -a --remove-destination \
+            "$BACKUP_DIR/sshd_config.hardening" \
             "$MANAGED_CONFIG"
 
     else
@@ -559,35 +545,14 @@ done
 
 
 # ============================================================
-# 检查 sshd_config.d
-# ============================================================
-
-mkdir -p /etc/ssh/sshd_config.d
-
-
-if ! grep -Eq \
-    '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' \
-    /etc/ssh/sshd_config; then
-
-    die "未检测到 Include /etc/ssh/sshd_config.d/*.conf，请先检查 /etc/ssh/sshd_config"
-
-fi
-
-
-log "sshd_config.d 已启用"
-
-
-# ============================================================
 # 检查现有 SSH 配置
-#
-# 端口配置已在前一步统一为 40022；此处检查其余可能影响最终结果的设置。
 # ============================================================
 
 log "检查现有 SSH 配置..."
 
 
 SSH_CONFIG_FILES=(
-    "/etc/ssh/sshd_config"
+    "$SSHD_CONFIG"
 )
 
 
@@ -601,7 +566,6 @@ done < <(
         -maxdepth 1 \
         -type f \
         -name '*.conf' \
-        ! -path "$MANAGED_CONFIG" \
         -print0 \
         2>/dev/null
 
@@ -639,7 +603,7 @@ done
 
 if [[ "$FOUND_EXISTING" == "1" ]]; then
 
-    warn "以上配置不会被脚本覆盖，稍后通过 sshd -T 检查最终生效值"
+    warn "稍后通过 sshd -T 检查最终生效值"
 
 else
 
@@ -652,46 +616,55 @@ fi
 # 统一旧端口并写入脚本管理的 SSH 配置
 # ============================================================
 
-disable_existing_ssh_port_directives
+install_sshd_config() {
+    local tmp
+    local include="Include $MANAGED_CONFIG"
+    local -a settings=(
+        '# Managed by ssh-hardening.sh'
+        "Port $SSH_PORT"
+        'PubkeyAuthentication yes'
+        'PasswordAuthentication no'
+        'KbdInteractiveAuthentication no'
+        'PermitEmptyPasswords no'
+    )
 
-cat > "$MANAGED_CONFIG" <<EOF
-# ============================================================
-# Managed by ssh-hardening.sh
-# ============================================================
+    if [[ "$TARGET_USER" == root ]]; then
+        settings+=('PermitRootLogin prohibit-password')
+    fi
 
-Port ${SSH_PORT}
+    if [[ -f "$PREVIOUS_MANAGED_CONFIG" ]] &&
+        grep -Fxq '# Managed by ssh-hardening.sh' "$PREVIOUS_MANAGED_CONFIG"; then
+        SSH_DROPINS_MODIFIED+=("$PREVIOUS_MANAGED_CONFIG")
+        rm -f -- "$PREVIOUS_MANAGED_CONFIG" || return 1
+        log "已迁移旧版脚本配置：$PREVIOUS_MANAGED_CONFIG"
+    fi
 
-PubkeyAuthentication yes
+    disable_existing_ssh_port_directives || return 1
 
-PasswordAuthentication no
+    tmp=$(mktemp "${MANAGED_CONFIG}.XXXXXX") || return 1
+    if ! printf '%s\n' "${settings[@]}" > "$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$MANAGED_CONFIG"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 
-KbdInteractiveAuthentication no
+    tmp=$(mktemp "${SSHD_CONFIG}.XXXXXX") || return 1
+    if ! cp -aL -- "$SSHD_CONFIG" "$tmp" ||
+       ! awk -v include="$include" 'BEGIN {print include} $0 != include' "$SSHD_CONFIG" > "$tmp" ||
+       ! mv -fT -- "$tmp" "$SSHD_CONFIG"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
 
-PermitEmptyPasswords no
-EOF
 
-
-# ------------------------------------------------------------
-# root 用户：
-#
-# 禁止 root 密码登录
-# 允许 root 公钥登录
-# ------------------------------------------------------------
-
-if [[ "$TARGET_USER" == "root" ]]; then
-
-    cat >> "$MANAGED_CONFIG" <<'EOF'
-
-PermitRootLogin prohibit-password
-EOF
-
+if ! install_sshd_config; then
+    rollback_ssh
+    die "无法写入 SSH 加固配置，已经恢复原配置"
 fi
 
 
-chmod 644 "$MANAGED_CONFIG"
-
-
-log "SSH 安全配置已生成：$MANAGED_CONFIG"
+log "SSH 安全配置已生成并在主配置首行加载：$MANAGED_CONFIG"
 
 
 # ============================================================
@@ -714,9 +687,10 @@ log "sshd -t 配置检查通过"
 # 检查最终实际生效配置
 # ============================================================
 
-SSHD_EFFECTIVE="$(
-    "$SSHD_BIN" -T
-)"
+if ! SSHD_EFFECTIVE="$("$SSHD_BIN" -T)"; then
+    rollback_ssh
+    die "无法读取 sshd 实际配置，已经恢复原配置"
+fi
 
 
 get_sshd_value() {
